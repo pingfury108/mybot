@@ -25,7 +25,7 @@ coalesce = true
 # 键名必须与代码里 @task("xxx") 的名字一致
 [tasks.demo]
 cron = "*/30 * * * *"
-enabled = true
+enabled = false # 冒烟测试用，手动跑：uv run mybot run demo --dry
 timeout = 60
 on_error = "notify" # notify | silent
 description = "示例任务，验证链路是否通"
