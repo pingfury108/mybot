@@ -5,6 +5,9 @@
   warn    —— 上游抖动/降级信号
   crit    —— 服务侧确定异常（含连接被拒绝、identity 失效）
   unknown —— 本机网络问题导致探测不可用（不冒充服务故障）
+
+搜题活动（是否有真实用户在用）单独跟踪，用于决定告警严重性：
+有流量时异常 = 正在影响用户，无流量时只作提醒。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ STATE_KEY = "souti:state"
 LEVEL_ORDER = {"ok": 0, "warn": 1, "unknown": 2, "crit": 3}
 BAD_OUTCOMES = ("degraded", "upstream_error", "network_error")
 ALERTED = ("warn", "crit", "unknown")
+HIST_MAX = 120
 
 
 async def fetch_status(base_url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -56,6 +60,121 @@ def _is_healthy(snap: dict[str, Any] | None) -> bool:
     if snap is None:
         return False
     return bool(snap.get("healthy", True)) and bool(_zyb(snap).get("healthy", True))
+
+
+def update_search_state(prev: dict, snap: dict[str, Any] | None, now: int, window_min: int) -> dict:
+    """把本次采样追加进小窗口。探测失败时保持原状。"""
+    if snap is None:
+        return dict(prev or {})
+
+    zyb = _zyb(snap)
+    stats = zyb.get("stats") or {}
+    total = int(stats.get("total") or 0)
+    last_at = (zyb.get("last_search") or {}).get("at")
+
+    hist = [list(h) for h in (prev.get("hist") or [])]
+    # 服务重启后累计可能归零，不能当成负增长
+    reset = bool(hist) and total < int(prev.get("total") or 0)
+    if reset:
+        hist = []
+    hist.append([now, total])
+    hist = [h for h in hist if now - h[0] <= window_min * 60][-HIST_MAX:]
+
+    return {
+        "last_at": last_at if last_at is not None else prev.get("last_at"),
+        "total": total,
+        "hist": hist,
+        "reset": reset,
+    }
+
+
+def search_summary(search: dict, now: int, active_minutes: int, window_min: int) -> dict:
+    """从窗口算出「最近有没有人在搜题」。"""
+    last_at = search.get("last_at")
+    hist = search.get("hist") or []
+    delta = int(hist[-1][1] - hist[0][1]) if len(hist) >= 2 else 0
+    span = min(window_min, max(1, (now - int(hist[0][0])) // 60)) if len(hist) >= 2 else 0
+    since_last = (now - int(last_at)) if last_at else None
+    active = bool(delta > 0 or (since_last is not None and since_last < active_minutes * 60))
+    return {
+        "since_last": since_last,
+        "delta": delta,
+        "span": span,
+        "active": active,
+        "reset": bool(search.get("reset")),
+    }
+
+
+def fmt_activity(summary: dict) -> str:
+    if summary["since_last"] is None:
+        return "本次启动后无搜题"
+    ago = _fmt_duration(summary["since_last"])
+    if summary["delta"] > 0:
+        return f"{ago}前 · 近 {summary['span']} 分钟 +{summary['delta']}"
+    if summary["span"] >= 2:
+        return f"{ago}前 · 期间无新增"
+    return f"{ago}前"
+
+
+def _blank_daily(date: str) -> dict:
+    return {
+        "date": date,
+        "searches": 0,
+        "ok": 0,
+        "degraded": 0,
+        "err_identity": 0,
+        "err_other": 0,
+        "samples": 0,
+        "bad_samples": 0,
+        "max_latency": 0,
+    }
+
+
+def update_daily(
+    prev_daily: dict | None,
+    prev_snap: dict[str, Any] | None,
+    snap: dict[str, Any] | None,
+    today: str,
+) -> tuple[dict, dict | None]:
+    """按天累加使用情况。返回 (当日桶, 跨天时的昨日收口)。
+
+    用逐次增量累加而不是 total - 日初：服务重启后 total 归零也不会算错。
+    """
+    prev_daily = dict(prev_daily or {})
+    yesterday = None
+    if prev_daily.get("date") != today:
+        if prev_daily.get("samples"):
+            yesterday = prev_daily
+        daily = _blank_daily(today)
+    else:
+        daily = {**_blank_daily(today), **prev_daily}
+
+    if snap is None:
+        return daily, yesterday
+
+    zyb = _zyb(snap)
+    stats = zyb.get("stats") or {}
+    prev_stats = _zyb(prev_snap).get("stats") or {}
+
+    if prev_snap is not None:  # 没有基线（首次采样）就不计增量
+
+        def delta(key: str) -> int:
+            cur, old = int(stats.get(key) or 0), int(prev_stats.get(key) or 0)
+            return max(0, cur - old)  # 重置时算 0
+
+        daily["searches"] += delta("total")
+        daily["ok"] += delta("ok")
+        daily["degraded"] += delta("degraded_final")
+        daily["err_identity"] += delta("err_identity")
+        daily["err_other"] += delta("err_other")
+
+    daily["samples"] += 1
+    if not _is_healthy(snap):
+        daily["bad_samples"] += 1
+    lat = (zyb.get("last_search") or {}).get("latency_ms")
+    if lat:
+        daily["max_latency"] = max(int(daily["max_latency"]), int(lat))
+    return daily, yesterday
 
 
 def evaluate(
@@ -115,6 +234,8 @@ def decide_notify(
     unknown_after: int,
     min_bad_seconds: int,
     force: bool = False,
+    active: bool = True,
+    quiet_when_idle: bool = False,
 ) -> tuple[bool, str | None]:
     """是否推送 + 从哪个档位恢复（恢复时用）。"""
     if force:
@@ -126,6 +247,10 @@ def decide_notify(
         # 恢复：必须「确实推送过告警」且「异常持续够久」，避免闪断噪音
         if notified_level in ALERTED and bad_seconds >= min_bad_seconds:
             return True, prev_level
+        return False, None
+
+    # 无人使用时的 warn 只记日志，不打扰
+    if level == "warn" and quiet_when_idle and not active:
         return False, None
 
     if level == "unknown" and streak < unknown_after:
@@ -152,6 +277,8 @@ def render(
     base_url: str,
     recovered_from: str | None = None,
     err: str = "",
+    activity_text: str = "",
+    active: bool = True,
 ) -> TaskResult:
     if recovered_from == "unknown":
         icon, title = "⚠️", "souti 探测已恢复（期间服务状态未知）"
@@ -163,7 +290,7 @@ def render(
         icon, title = "⚠️", "souti 探测异常（本机网络）"
     else:
         icon = {"warn": "⚠️", "crit": "🚨"}[level]
-        title = "souti 异常"
+        title = "souti 异常（有人在使用）" if active else "souti 异常（近期无人使用）"
 
     head = f"<code>{esc(base_url)}</code>"
     if since:
@@ -174,6 +301,8 @@ def render(
 
     if snap is None:
         body = f"{head}\n\n探测失败，连续 {streak} 次拿不到 /status。"
+        if activity_text:
+            body += f"\n搜题      {esc(activity_text)}"
         if err:
             body += f"\n<pre>{esc(err[:300])}</pre>"
         body += (
@@ -193,9 +322,13 @@ def render(
         head,
         "",
         f"健康      <b>{str(_is_healthy(snap)).lower()}</b>   连续失败  <b>{zyb.get('consecutive_fail', 0)}</b>",
-        f"最近搜题  <b>{last_search.get('outcome') or '-'}</b>  ·  {last_search.get('latency_ms') or '-'}ms"
-        f"  ·  count={count if count is not None else '-'}",
     ]
+    if activity_text:
+        lines.append(f"搜题      {esc(activity_text)}")
+    lines.append(
+        f"最近搜题  <b>{last_search.get('outcome') or '-'}</b>  ·  {last_search.get('latency_ms') or '-'}ms"
+        f"  ·  count={count if count is not None else '-'}"
+    )
     if last_error and level != "ok":  # 成功后 last_error 不清空，正常态不展示避免误读
         lines.append(
             f"最近错误  errno={last_error.get('errno')}  {esc(str(last_error.get('errstr') or ''))}"
@@ -215,6 +348,12 @@ def render(
             err_other=stats.get("err_other", 0),
         )
     )
+    uptime = snap.get("uptime_s")
+    if uptime is not None:
+        up = int(uptime)
+        lines.append(
+            f"服务      <b>{_fmt_duration(up)}前刚重启</b>" if up < 600 else f"服务      uptime {_fmt_duration(up)}"
+        )
 
     if reasons:
         lines += ["", "👉 " + "；".join(esc(r) for r in reasons)]
@@ -227,6 +366,14 @@ def render(
     return TaskResult(title=f"{icon} {title}", body="\n".join(lines))
 
 
+def _mark_delivered(ctx: TaskContext, level: str, now: int) -> None:
+    """消息确认送达后才记 notified_*；未送达则下轮继续重试。"""
+    st = ctx.store.get_state(STATE_KEY) or {}
+    st["notified_at"] = now
+    st["notified_level"] = level
+    ctx.store.set_state(STATE_KEY, st)
+
+
 @task("souti_watch")
 async def souti_watch(ctx: TaskContext) -> TaskResult | None:
     opts = ctx.options
@@ -237,7 +384,10 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
     alert_after = int(opts.get("alert_after_fails", 3))
     unknown_after = int(opts.get("unknown_after_fails", 2))
     min_bad = int(opts.get("min_bad_seconds", 180))
-    cooldown_s = int(opts.get("cooldown_seconds", 60))
+    cooldown_s = int(opts.get("cooldown_seconds", 300))
+    window_min = int(opts.get("activity_window_minutes", 10))
+    active_min = int(opts.get("active_threshold_minutes", 10))
+    quiet_when_idle = bool(opts.get("quiet_when_idle", True))
     force = bool(opts.get("always_notify", False))
     timeout = float(opts.get("timeout_s", 5))
 
@@ -258,10 +408,17 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
         kind = classify_error(e)
         ctx.logger.warning("souti 探测失败(%s): %s", kind, err)
 
+    now = int(time.time())
+    search = update_search_state(state.get("search") or {}, snap, now, window_min)
+    summary = search_summary(search, now, active_min, window_min)
+    activity_text = fmt_activity(summary)
+
+    today = time.strftime("%Y-%m-%d")
+    daily, yesterday = update_daily(state.get("daily"), prev_snap, snap, today)
+
     streak = 0 if _is_healthy(snap) else prev_streak + 1
     level, reasons = evaluate(snap, prev_snap, streak, alert_after, kind)
 
-    now = int(time.time())
     bad_seconds = now - int(prev_since) if prev_since else 0
     notify, recovered_from = decide_notify(
         prev_level=prev_level,
@@ -275,6 +432,8 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
         unknown_after=unknown_after,
         min_bad_seconds=min_bad,
         force=force,
+        active=summary["active"],
+        quiet_when_idle=quiet_when_idle,
     )
 
     if level == "ok":
@@ -296,18 +455,24 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
                 "notified_at": notified_at,
                 "notified_level": notified_level,
                 "snapshot": snap if snap is not None else prev_snap,
+                "search": search,
+                "daily": daily,
+                "yesterday": yesterday or state.get("yesterday") or {},
                 "last_err": err or state.get("last_err") or "",
             },
         )
 
     if not notify:
-        ctx.logger.info("souti 档位 %s（静默）", level)
+        ctx.logger.info(
+            "souti 档位 %s（静默，%s）", level, "活跃" if summary["active"] else "无流量"
+        )
         return None
 
     ctx.logger.info(
-        "souti 档位 %s → 推送（%s）",
+        "souti 档位 %s → 推送（%s；%s）",
         level,
         "；".join(reasons) or f"恢复自 {recovered_from}",
+        activity_text,
     )
     result = render(
         level,
@@ -318,14 +483,8 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
         base_url,
         recovered_from,
         err,
+        activity_text,
+        summary["active"],
     )
     result.on_delivered = lambda _msg_id: _mark_delivered(ctx, level, now)
     return result
-
-
-def _mark_delivered(ctx: TaskContext, level: str, now: int) -> None:
-    """消息确认送达后才记 notified_*；未送达则下轮继续重试。"""
-    st = ctx.store.get_state(STATE_KEY) or {}
-    st["notified_at"] = now
-    st["notified_level"] = level
-    ctx.store.set_state(STATE_KEY, st)

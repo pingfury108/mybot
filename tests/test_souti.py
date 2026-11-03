@@ -162,3 +162,152 @@ def test_render_network_failure_hides_service_judgement() -> None:
     res = render("unknown", None, ["不可达"], 2, 900, "http://x", err="OSError: no route")
     assert "本机网络" in res.title
     assert "无法判断" in res.body
+
+
+# ── 搜题活动 ──
+
+
+def _snap(total: int, last_at: int | None) -> dict:
+    return {
+        "healthy": True,
+        "uptime_s": 100,
+        "providers": {
+            "zyb": {
+                "healthy": True,
+                "consecutive_fail": 0,
+                "identity_invalid": False,
+                "last_search": {"outcome": "ok", "count": 1, "latency_ms": 300, "at": last_at},
+                "stats": {"total": total, "ok": total},
+            }
+        },
+    }
+
+
+def test_search_state_accumulates_delta() -> None:
+    from mybot.tasks.souti_watch import search_summary, update_search_state
+
+    st = update_search_state({}, _snap(10, 1000), now=1000, window_min=10)
+    st = update_search_state(st, _snap(13, 1050), now=1060, window_min=10)
+    s = search_summary(st, now=1060, active_minutes=10, window_min=10)
+    assert (s["delta"], s["active"]) == (3, True)
+
+
+def test_search_state_reset_on_restart() -> None:
+    from mybot.tasks.souti_watch import update_search_state
+
+    st = update_search_state({}, _snap(50, 1000), now=1000, window_min=10)
+    st = update_search_state(st, _snap(1, 1005), now=1060, window_min=10)  # 服务重启清零
+    assert st["reset"] is True
+    assert st["total"] == 1
+    assert len(st["hist"]) == 1  # 历史清空，只留本次
+
+
+def test_search_state_keeps_prev_when_probe_failed() -> None:
+    from mybot.tasks.souti_watch import update_search_state
+
+    prev = {"last_at": 1000, "total": 5, "hist": [[1000, 5]], "reset": False}
+    assert update_search_state(prev, None, now=2000, window_min=10) == prev
+
+
+def test_search_state_trims_window() -> None:
+    from mybot.tasks.souti_watch import update_search_state
+
+    st = {"last_at": 1, "total": 5, "hist": [[0, 5]], "reset": False}
+    st = update_search_state(st, _snap(5, 1), now=3600, window_min=10)
+    assert len(st["hist"]) == 1  # 1 小时前的点被裁掉
+
+
+def test_idle_when_old_and_no_delta() -> None:
+    from mybot.tasks.souti_watch import search_summary
+
+    s = search_summary({"last_at": 1000, "hist": [[1000, 5], [5000, 5]]}, 5000, 10, 10)
+    assert s["active"] is False
+    assert s["delta"] == 0
+
+
+def test_fmt_activity_texts() -> None:
+    from mybot.tasks.souti_watch import fmt_activity
+
+    assert fmt_activity({"since_last": None, "delta": 0, "span": 0}) == "本次启动后无搜题"
+    assert "+3" in fmt_activity({"since_last": 120, "delta": 3, "span": 10})
+    assert "期间无新增" in fmt_activity({"since_last": 2400, "delta": 0, "span": 10})
+
+
+def test_quiet_when_idle_suppresses_warn_only() -> None:
+    assert _d(level="warn", streak=1, active=False, quiet_when_idle=True)[0] is False
+    assert _d(level="crit", streak=3, active=False, quiet_when_idle=True)[0] is True
+    assert _d(level="warn", streak=1, active=True, quiet_when_idle=True)[0] is True
+
+
+def test_render_title_reflects_activity() -> None:
+    assert "有人在使用" in render("crit", HEALTHY, [], 3, None, "http://x", active=True).title
+    assert "无人使用" in render("crit", HEALTHY, [], 3, None, "http://x", active=False).title
+    body = render("crit", HEALTHY, [], 3, None, "http://x", activity_text="40 分钟前 · 期间无新增").body
+    assert "搜题      40 分钟前" in body
+
+
+# ── 日桶 ──
+
+
+def test_daily_accumulates_deltas() -> None:
+    from mybot.tasks.souti_watch import update_daily
+
+    d, y = update_daily(None, None, _snap(10, 1000), "2026-11-03")
+    assert (y, d["samples"], d["searches"]) == (None, 1, 0)  # 首个采样无基线
+    d, _ = update_daily(d, _snap(10, 1000), _snap(14, 1060), "2026-11-03")
+    assert (d["searches"], d["ok"], d["samples"]) == (4, 4, 2)
+
+
+def test_daily_rollover_moves_to_yesterday() -> None:
+    from mybot.tasks.souti_watch import update_daily
+
+    d, _ = update_daily(None, None, _snap(3, 1000), "2026-11-03")
+    d2, y = update_daily(d, _snap(3, 1000), _snap(5, 2000), "2026-11-04")
+    assert y is not None and y["date"] == "2026-11-03"
+    assert d2["date"] == "2026-11-04"
+    assert d2["samples"] == 1
+
+
+def test_daily_ignores_counter_reset() -> None:
+    from mybot.tasks.souti_watch import update_daily
+
+    d, _ = update_daily(None, None, _snap(50, 1000), "2026-11-03")
+    d, _ = update_daily(d, _snap(50, 1000), _snap(1, 1060), "2026-11-03")  # 服务重启
+    assert d["searches"] == 0
+
+
+def test_daily_bad_samples_and_latency() -> None:
+    from mybot.tasks.souti_watch import update_daily
+
+    bad = _snap(1, 1000)
+    bad["healthy"] = False
+    d, _ = update_daily(None, None, bad, "2026-11-03")
+    assert (d["samples"], d["bad_samples"], d["max_latency"]) == (1, 1, 300)
+
+
+def test_render_daily_no_data() -> None:
+    from mybot.tasks.souti_daily import render_daily
+
+    res = render_daily({"date": "2026-11-02", "samples": 0}, None, "http://x")
+    assert "昨日无采样" in res.body
+
+
+def test_render_daily_full() -> None:
+    from mybot.tasks.souti_daily import render_daily
+
+    day = {
+        "date": "2026-11-02",
+        "searches": 23,
+        "ok": 21,
+        "degraded": 2,
+        "err_identity": 1,
+        "err_other": 0,
+        "samples": 720,
+        "bad_samples": 3,
+        "max_latency": 1374,
+    }
+    res = render_daily(day, _snap(23, 1000), "http://x")
+    assert "11-02" in res.title
+    assert "<b>23</b> 次" in res.body
+    assert "99.6%" in res.body
+    assert "最高 1374ms" in res.body
