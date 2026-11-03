@@ -98,8 +98,9 @@ class Runner:
             if raw is None:  # 任务主动静默（如监控类任务无变化）
                 log.info("任务静默 %s（无变化）", name)
             else:
-                text = _render(_normalize(raw))
-                message_id, notified = await self._deliver(name, text, tcfg, dry_run)
+                res = _normalize(raw)
+                text = _render(res)
+                message_id, notified = await self._deliver(name, text, tcfg, dry_run, res)
         elif tcfg.on_error == "notify" and not dry_run:
             notified = await self._notify_failure(name, error, tcfg)
 
@@ -120,7 +121,7 @@ class Runner:
         return result
 
     async def _deliver(
-        self, name: str, text: str, tcfg: TaskConfig, dry_run: bool
+        self, name: str, text: str, tcfg: TaskConfig, dry_run: bool, res: TaskResult | None = None
     ) -> tuple[int | None, bool]:
         if dry_run or self._notifier is None:
             print(f"\n===== [{name}] =====\n{text}\n")
@@ -129,6 +130,11 @@ class Runner:
             message_id = await self._notifier.send(
                 text, chat_id=tcfg.chat_id, thread_id=tcfg.thread_id
             )
+            if message_id is not None and res is not None and res.on_delivered:
+                try:
+                    res.on_delivered(message_id)
+                except Exception:  # noqa: BLE001 - 回调失败不影响推送结论
+                    log.warning("on_delivered 回调失败 %s", name, exc_info=True)
             return message_id, message_id is not None
         except TimeoutError:
             log.warning("推送超时 %s（网络不通？消息未送达）", name)

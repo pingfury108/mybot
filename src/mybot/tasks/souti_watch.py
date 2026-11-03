@@ -291,8 +291,10 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
                 "level": level,
                 "streak": streak,
                 "since": since,
-                "notified_at": now if notify else notified_at,
-                "notified_level": level if notify else notified_level,
+                # notified_* 只在「真的送达」后由 on_delivered 更新，
+                # 送达失败则保持原值 -> 下一轮会重试推送
+                "notified_at": notified_at,
+                "notified_level": notified_level,
                 "snapshot": snap if snap is not None else prev_snap,
                 "last_err": err or state.get("last_err") or "",
             },
@@ -307,7 +309,7 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
         level,
         "；".join(reasons) or f"恢复自 {recovered_from}",
     )
-    return render(
+    result = render(
         level,
         snap,
         reasons,
@@ -317,3 +319,13 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
         recovered_from,
         err,
     )
+    result.on_delivered = lambda _msg_id: _mark_delivered(ctx, level, now)
+    return result
+
+
+def _mark_delivered(ctx: TaskContext, level: str, now: int) -> None:
+    """消息确认送达后才记 notified_*；未送达则下轮继续重试。"""
+    st = ctx.store.get_state(STATE_KEY) or {}
+    st["notified_at"] = now
+    st["notified_level"] = level
+    ctx.store.set_state(STATE_KEY, st)

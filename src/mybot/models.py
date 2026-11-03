@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +25,8 @@ class TaskResult:
     body: str = ""
     title: str = ""
     meta: dict = field(default_factory=dict)
+    # 成功送达 TG 后回调（参数为 message_id）；送达失败不会调用
+    on_delivered: Callable[[int | None], None] | None = None
 
 
 @dataclass(slots=True)
