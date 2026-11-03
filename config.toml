@@ -39,3 +39,20 @@ description = "工作日 9 点日报（待接入真实数据源）"
 # 可选：覆盖默认推送目标
 # chat_id = -1001234567890
 # thread_id = 0
+
+[tasks.souti_watch]
+cron = "* * * * *"
+enabled = true
+timeout = 30
+on_error = "notify"
+description = "souti 服务健康巡检（仅在档位变化/持续异常时推送）"
+
+[tasks.souti_watch.options]
+base_url = "http://192.168.31.251:27650"
+timeout_s = 5
+alert_after_fails = 3 # 服务侧异常连续几次才升级为 crit
+unknown_after_fails = 2 # 本机网络不可达连续几次才推（不冒充服务故障）
+min_bad_seconds = 180 # 异常不足 3 分钟不推「恢复」，抑制闪断噪音
+cooldown_seconds = 60 # 同档位重复提醒间隔
+notify_recovered = true
+always_notify = false # 调试时设 true，每次探测都推

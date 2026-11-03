@@ -65,8 +65,19 @@ class Notifier:
         chat_id: int | None = None,
         thread_id: int | None = None,
         filename: str = "report.md",
+        timeout: float = 20.0,
     ) -> int | None:
         """发送文本，自动分片；片段过多时改发文件。返回最后一条消息 id。"""
+        async with asyncio.timeout(timeout):  # 兜住网络卡死，避免拖住整个调度
+            return await self._send(text, chat_id, thread_id, filename)
+
+    async def _send(
+        self,
+        text: str,
+        chat_id: int | None,
+        thread_id: int | None,
+        filename: str,
+    ) -> int | None:
         target = chat_id if chat_id is not None else self._default_chat_id
         parts = split_text(text)
 

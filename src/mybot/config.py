@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -33,6 +33,7 @@ class TaskConfig(BaseModel):
     description: str = ""
     chat_id: int | None = None
     thread_id: int | None = None
+    options: dict[str, Any] = Field(default_factory=dict)  # 任务私有参数
 
 
 class AppConfig(BaseModel):

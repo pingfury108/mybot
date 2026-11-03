@@ -40,7 +40,7 @@ def _resolve_proxy(cfg: AppConfig) -> str:
 
 def build_bot(cfg: AppConfig) -> Bot:
     proxy = _resolve_proxy(cfg)
-    session = AiohttpSession(proxy=proxy) if proxy else None
+    session = AiohttpSession(proxy=proxy, timeout=30) if proxy else AiohttpSession(timeout=30)
     if proxy:
         log.info("Telegram 走代理: %s", proxy)
     return Bot(
