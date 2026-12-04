@@ -56,6 +56,33 @@ def _zyb(snap: dict[str, Any] | None) -> dict[str, Any]:
     return ((snap or {}).get("providers") or {}).get("zyb") or {}
 
 
+def freshness(zyb: dict[str, Any], now: int, window_min: int) -> str:
+    """搜题证据的新鲜度：fresh（窗口内有搜题）/ idle（无流量，信号陈旧）/ unknown（无任何数据）。
+
+    优先用服务端 stale / last_search_age_s 字段；旧版服务端缺字段时用 last_search.at 自算。
+    """
+    if "stale" in zyb:  # 新版服务端
+        if zyb.get("stale"):
+            return "idle"
+        age = zyb.get("last_search_age_s")
+        if age is not None:
+            return "fresh" if int(age) <= window_min * 60 else "idle"
+        return "idle"  # stale=False + age=None：刚重启零流量，无证据
+    at = (zyb.get("last_search") or {}).get("at")  # 旧版服务端
+    if at is None:
+        return "unknown"
+    return "fresh" if now - int(at) <= window_min * 60 else "idle"
+
+
+def _age_of(zyb: dict[str, Any], now: int) -> int | None:
+    """最近一次搜题距今秒数。优先服务端 last_search_age_s，避免时钟偏差。"""
+    age = zyb.get("last_search_age_s")
+    if age is not None:
+        return int(age)
+    at = (zyb.get("last_search") or {}).get("at")
+    return now - int(at) if at else None
+
+
 def _is_healthy(snap: dict[str, Any] | None) -> bool:
     if snap is None:
         return False
@@ -88,13 +115,21 @@ def update_search_state(prev: dict, snap: dict[str, Any] | None, now: int, windo
     }
 
 
-def search_summary(search: dict, now: int, active_minutes: int, window_min: int) -> dict:
-    """从窗口算出「最近有没有人在搜题」。"""
-    last_at = search.get("last_at")
+def search_summary(
+    search: dict,
+    now: int,
+    active_minutes: int,
+    window_min: int,
+    zyb: dict[str, Any] | None = None,
+) -> dict:
+    """算「最近有没有人在搜题」。优先服务端 last_search_age_s，免时钟偏差。"""
     hist = search.get("hist") or []
     delta = int(hist[-1][1] - hist[0][1]) if len(hist) >= 2 else 0
     span = min(window_min, max(1, (now - int(hist[0][0])) // 60)) if len(hist) >= 2 else 0
-    since_last = (now - int(last_at)) if last_at else None
+    since_last = _age_of(zyb or {}, now)
+    if since_last is None:
+        last_at = search.get("last_at")
+        since_last = (now - int(last_at)) if last_at else None
     active = bool(delta > 0 or (since_last is not None and since_last < active_minutes * 60))
     return {
         "since_last": since_last,
@@ -126,6 +161,9 @@ def _blank_daily(date: str) -> dict:
         "err_other": 0,
         "samples": 0,
         "bad_samples": 0,
+        "unhealthy": 0,   # 服务自己报 unhealthy（新鲜失败流量）
+        "probe_fail": 0,  # 我们连不上 /status
+        "stale_samples": 0,  # 无流量（健康未知）
         "max_latency": 0,
     }
 
@@ -135,6 +173,7 @@ def update_daily(
     prev_snap: dict[str, Any] | None,
     snap: dict[str, Any] | None,
     today: str,
+    idle: bool = False,
 ) -> tuple[dict, dict | None]:
     """按天累加使用情况。返回 (当日桶, 跨天时的昨日收口)。
 
@@ -169,8 +208,11 @@ def update_daily(
         daily["err_other"] += delta("err_other")
 
     daily["samples"] += 1
+    if idle:
+        daily["stale_samples"] += 1
     if not _is_healthy(snap):
         daily["bad_samples"] += 1
+        daily["unhealthy"] += 1
     lat = (zyb.get("last_search") or {}).get("latency_ms")
     if lat:
         daily["max_latency"] = max(int(daily["max_latency"]), int(lat))
@@ -183,8 +225,16 @@ def evaluate(
     streak: int,
     alert_after: int,
     fail_kind: str = "network",
+    warn_after: int = 2,
+    mode: str = "fresh",
+    window_min: int = 10,
+    now: int | None = None,
 ) -> tuple[str, list[str]]:
-    """纯函数：快照 → (档位, 原因列表)。"""
+    """纯函数：快照 → (档位, 原因列表)。
+
+    mode=freshness（fresh/idle/unknown）：无流量时 consecutive_fail/outcome 是陈旧值，
+    不得作为告警依据——这是「服务没挂但没人用」与「真故障」的分界线。
+    """
     if snap is None:
         if fail_kind == "service":
             level = "crit" if streak >= alert_after else "warn"
@@ -199,15 +249,21 @@ def evaluate(
     level = "ok"
 
     if not _is_healthy(snap):
-        level = "crit" if streak >= alert_after else "warn"
-        reasons.append(f"healthy=false（连续 {streak} 次）")
+        if streak >= alert_after:
+            level = "crit"
+            reasons.append(f"healthy=false（连续 {streak} 次）")
+        elif streak >= warn_after:
+            level = "warn"
+            reasons.append(f"healthy=false（连续 {streak} 次）")
+        # streak==1：单点抖动，静默
 
-    if zyb.get("consecutive_fail", 0) > 0:
+    fresh = mode == "fresh"
+    if fresh and zyb.get("consecutive_fail", 0) > 0:
         level = max(level, "warn", key=LEVEL_ORDER.get)
         reasons.append(f"consecutive_fail={zyb['consecutive_fail']}")
 
     outcome = (zyb.get("last_search") or {}).get("outcome")
-    if outcome in BAD_OUTCOMES:
+    if fresh and outcome in BAD_OUTCOMES:
         level = max(level, "warn", key=LEVEL_ORDER.get)
         reasons.append(f"last_search={outcome}")
 
@@ -382,6 +438,7 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
         raise ValueError("souti_watch 缺少 options.base_url")
 
     alert_after = int(opts.get("alert_after_fails", 3))
+    warn_after = int(opts.get("warn_after_fails", 2))
     unknown_after = int(opts.get("unknown_after_fails", 2))
     min_bad = int(opts.get("min_bad_seconds", 180))
     cooldown_s = int(opts.get("cooldown_seconds", 300))
@@ -409,15 +466,21 @@ async def souti_watch(ctx: TaskContext) -> TaskResult | None:
         ctx.logger.warning("souti 探测失败(%s): %s", kind, err)
 
     now = int(time.time())
+    zyb = _zyb(snap)
+    mode = freshness(zyb, now, window_min) if snap else "unknown"
     search = update_search_state(state.get("search") or {}, snap, now, window_min)
-    summary = search_summary(search, now, active_min, window_min)
+    summary = search_summary(search, now, active_min, window_min, zyb)
     activity_text = fmt_activity(summary)
 
     today = time.strftime("%Y-%m-%d")
-    daily, yesterday = update_daily(state.get("daily"), prev_snap, snap, today)
+    daily, yesterday = update_daily(
+        state.get("daily"), prev_snap, snap, today, idle=(mode == "idle")
+    )
 
     streak = 0 if _is_healthy(snap) else prev_streak + 1
-    level, reasons = evaluate(snap, prev_snap, streak, alert_after, kind)
+    level, reasons = evaluate(
+        snap, prev_snap, streak, alert_after, kind, warn_after, mode, window_min, now
+    )
 
     bad_seconds = now - int(prev_since) if prev_since else 0
     notify, recovered_from = decide_notify(

@@ -48,12 +48,13 @@ on_error = "notify"
 description = "souti 服务健康巡检（仅在档位变化/持续异常时推送）"
 
 [tasks.souti_watch.options]
-base_url = "http://192.168.31.251:27650"
+base_url = "http://MiWiFi-R1350-srv.local:27650"
 timeout_s = 5
 alert_after_fails = 3 # 服务侧异常连续几次才升级为 crit
+warn_after_fails = 2 # healthy=false 连续几次才推 warn（单次抖动静默）
 unknown_after_fails = 2 # 本机网络不可达连续几次才推（不冒充服务故障）
 min_bad_seconds = 180 # 异常不足 3 分钟不推「恢复」，抑制闪断噪音
-cooldown_seconds = 300 # 同档位重复提醒间隔（1 分钟 cron 下别设太小，否则刷屏）
+cooldown_seconds = 7200 # 同档位持续异常的重复提醒间隔（2 小时）
 activity_window_minutes = 10 # 搜题活动统计窗口
 active_threshold_minutes = 10 # 多久内有搜题算「有人在使用」
 quiet_when_idle = true # 无人使用时 warn 只记日志不推送（crit 照推）
@@ -61,12 +62,13 @@ notify_recovered = true
 always_notify = false # 调试时设 true，每次探测都推
 
 [tasks.souti_daily]
-cron = "0 9 * * *"
+cron = "*/10 * * * *" # 高频触发 + 任务内自门控：每天只发一次，送达前自动重试
 enabled = true
 timeout = 30
 on_error = "notify"
-description = "souti 昨日使用日报（每天 9 点）"
+description = "souti 昨日使用日报（每天 9 点后发出，未送达自动重试）"
 
 [tasks.souti_daily.options]
-base_url = "http://192.168.31.251:27650"
+base_url = "http://MiWiFi-R1350-srv.local:27650"
 timeout_s = 5
+report_hour = 9 # 当天到达这个小时后发昨日日报

@@ -1,10 +1,14 @@
-"""souti 使用日报：每天固定时间推一条昨日概况。
+"""souti 使用日报：每天 report_hour 点推昨日概况，送达前自动重试。
 
-数据来自 souti_watch 维护的日桶（kv 里的 daily/yesterday），本任务只读不写。
+自门控设计：cron 高频触发（每 10 分钟），任务内部用 kv 里的
+`souti_daily:sent` 记录「哪个日期的日报已确认送达」。未送达则每次触发都重试，
+直到 Telegram 确认收到（on_delivered）为止——进程重启、错过 9 点、TG 瞬断
+都不会让日报消失，最多迟到。
 """
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from ..models import TaskContext, TaskResult
@@ -12,18 +16,27 @@ from ..notifier import esc
 from ..registry import task
 from .souti_watch import STATE_KEY, _fmt_duration, _is_healthy, _zyb, fetch_status
 
-
-def _rate(samples: int, bad: int) -> float:
-    return (samples - bad) / samples * 100 if samples else 0.0
+SENT_KEY = "souti_daily:sent"
 
 
-def render_daily(day: dict, snap: dict[str, Any] | None, base_url: str) -> TaskResult:
+def due_for(now_hour: int, report_hour: int, sent: dict, target_date: str) -> bool:
+    """今天该不该发（或重发）日报。纯函数。"""
+    if now_hour < report_hour:
+        return False
+    if sent and sent.get("date") == target_date:
+        return not bool(sent.get("notified"))  # 已发过且确认送达 → 不再发；否则重试
+    return True
+
+
+def render_daily(day: dict, snap: dict[str, Any] | None, base_url: str, late: bool = False) -> TaskResult:
     date = str(day.get("date") or "-")
     samples = int(day.get("samples") or 0)
     bad = int(day.get("bad_samples") or 0)
     searches = int(day.get("searches") or 0)
 
     title = f"📊 souti 日报 · {date[5:]}" if len(date) >= 10 else "📊 souti 日报"
+    if late:
+        title += "（迟到）"
     head = f"<code>{esc(base_url)}</code>"
 
     if not samples:
@@ -41,7 +54,11 @@ def render_daily(day: dict, snap: dict[str, Any] | None, base_url: str) -> TaskR
     ]
     if day.get("max_latency"):
         lines.append(f"延迟      最高 {day['max_latency']}ms")
-    lines.append(f"健康      <b>{_rate(samples, bad):.1f}%</b>（异常 {bad} / {samples} 次采样）")
+    lines.append(f"健康      <b>{(samples - bad) / samples * 100:.1f}%</b>（异常 {bad} / {samples} 次采样）")
+    if day.get("stale_samples") or day.get("probe_fail"):
+        lines.append(
+            f"采样      其中无流量 {day.get('stale_samples', 0)} · 探测失败 {day.get('probe_fail', 0)}"
+        )
 
     if snap is not None:
         zyb = _zyb(snap)
@@ -52,8 +69,10 @@ def render_daily(day: dict, snap: dict[str, Any] | None, base_url: str) -> TaskR
             f"  vc={esc(str(identity.get('vc') or '-'))} ({esc(str(identity.get('vcname') or '-'))})"
         )
         if last_search.get("at"):
-            lines.append(f"当前      {'健康' if _is_healthy(snap) else '不健康'}"
-                         f" · 最近搜题 {esc(str(last_search.get('outcome') or '-'))}")
+            lines.append(
+                f"当前      {'健康' if _is_healthy(snap) else '不健康'}"
+                f" · 最近搜题 {esc(str(last_search.get('outcome') or '-'))}"
+            )
         uptime = snap.get("uptime_s")
         if uptime is not None:
             lines.append(f"服务      uptime {_fmt_duration(int(uptime))}")
@@ -70,23 +89,41 @@ async def souti_daily(ctx: TaskContext) -> TaskResult | None:
     base_url = str(opts.get("base_url") or "").strip()
     if not base_url:
         raise ValueError("souti_daily 缺少 options.base_url")
+    report_hour = int(opts.get("report_hour", 9))
+    window_days_data_key = STATE_KEY
 
-    state = ctx.store.get_state(STATE_KEY) or {}
-    day = state.get("yesterday") or {}
-    if not day.get("date"):
-        ctx.logger.warning("souti_daily 没有昨日数据，跳过")
+    now_t = ctx.store.get_state(SENT_KEY) or {}
+    today = ctx.store.get_state(window_days_data_key) or {}
+
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    now = datetime.now(ZoneInfo(ctx.timezone))
+    target_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    if not due_for(now.hour, report_hour, now_t, target_date):
         return None
 
+    day = today.get("yesterday") or {}
+    day_for_target = day if day.get("date") == target_date else {"date": target_date, "samples": 0}
+
     snap: dict[str, Any] | None = None
-    try:
+    try:  # 当前探测失败不该导致日报发不出去
         snap = await fetch_status(base_url, float(opts.get("timeout_s", 5)))
-    except Exception as e:  # noqa: BLE001 - 当前探测失败不该导致日报发不出去
+    except Exception as e:  # noqa: BLE001
         ctx.logger.warning("日报附带快照失败: %s", e)
 
+    late = now.hour > report_hour
     ctx.logger.info(
-        "souti 日报 %s：搜题 %s 次，采样 %s 次",
-        day.get("date"),
-        day.get("searches"),
-        day.get("samples"),
+        "souti 日报 %s：%s，采样 %s 次",
+        target_date,
+        "有数据" if day_for_target.get("samples") else "无数据",
+        day_for_target.get("samples", 0),
     )
-    return render_daily(day, snap, base_url)
+    result = render_daily(day_for_target, snap, base_url, late)
+
+    def _mark(_msg_id: int | None) -> None:
+        ctx.store.set_state(SENT_KEY, {"date": target_date, "notified": True})
+
+    result.on_delivered = _mark
+    return result

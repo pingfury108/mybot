@@ -311,3 +311,104 @@ def test_render_daily_full() -> None:
     assert "<b>23</b> 次" in res.body
     assert "99.6%" in res.body
     assert "最高 1374ms" in res.body
+
+
+# ── stale 语义（服务端 v2 字段）──
+
+
+def _snap_v2(total: int, last_at: int | None, stale: bool, age: int | None) -> dict:
+    snap = _snap(total, last_at)
+    z = snap["providers"]["zyb"]
+    z["stale"] = stale
+    z["last_search_age_s"] = age
+    return snap
+
+
+from mybot.tasks.souti_watch import freshness, search_summary, update_daily  # noqa: E402
+
+
+def test_freshness_prefers_server_fields() -> None:
+    now = 10000
+    assert freshness({"stale": True, "last_search_age_s": 30}, now, 10) == "idle"
+    assert freshness({"stale": False, "last_search_age_s": 30}, now, 10) == "fresh"
+    assert freshness({"stale": False, "last_search_age_s": 3600}, now, 10) == "idle"
+    # 刚重启零流量：stale=False + age=None → 无证据
+    assert freshness({"stale": False, "last_search_age_s": None}, now, 10) == "idle"
+
+
+def test_freshness_falls_back_for_old_server() -> None:
+    now = 10000
+    assert freshness({"last_search": {"at": now - 60}}, now, 10) == "fresh"
+    assert freshness({"last_search": {"at": now - 3600}}, now, 10) == "idle"
+    assert freshness({}, now, 10) == "unknown"
+
+
+def test_stale_cfail_and_outcome_do_not_warn() -> None:
+    """夜里无流量（新服务端 healthy=true）：consecutive_fail=9 / outcome 陈旧，不得告警。"""
+    snap = _snap_v2(20, 1000, stale=True, age=3600)
+    snap["providers"]["zyb"]["consecutive_fail"] = 9
+    snap["providers"]["zyb"]["last_search"]["outcome"] = "upstream_error"
+    assert evaluate(snap, None, 5, 3, mode="idle", now=10000, window_min=10) == ("ok", [])
+
+
+def test_idle_but_healthy_false_still_alerts() -> None:
+    """防御：即使服务端语义错乱（stale=true 却 healthy=false），也不静默。"""
+    snap = _snap_v2(20, 1000, stale=True, age=3600)
+    snap["healthy"] = False
+    snap["providers"]["zyb"]["healthy"] = False
+    assert evaluate(snap, None, 5, 3, mode="idle", now=10000, window_min=10)[0] == "crit"
+
+
+def test_warn_after_single_blip_silent() -> None:
+    snap = _snap(10, 1000)
+    snap["healthy"] = False
+    snap["providers"]["zyb"]["healthy"] = False
+    assert evaluate(snap, None, 1, 3, mode="fresh", now=1000, window_min=10)[0] == "ok"
+    assert evaluate(snap, None, 2, 3, mode="fresh", now=1000, window_min=10)[0] == "warn"
+    assert evaluate(snap, None, 3, 3, mode="fresh", now=1000, window_min=10)[0] == "crit"
+
+
+def test_fresh_failures_still_alert() -> None:
+    snap = _snap_v2(20, 1000, stale=False, age=5)
+    snap["healthy"] = False
+    snap["providers"]["zyb"]["healthy"] = False
+    level, reasons = evaluate(snap, None, 3, 3, mode="fresh", now=1000, window_min=10)
+    assert level == "crit"
+    assert any("healthy=false" in r for r in reasons)
+
+
+def test_summary_uses_server_age() -> None:
+    now = 10000
+    zyb = {"stale": False, "last_search_age_s": 42}
+    s = search_summary({"last_at": 1000, "hist": [[9400, 5], [10000, 5]]}, now, 10, 10, zyb)
+    assert s["since_last"] == 42  # 服务端 age 优先，不用本地 now-at
+
+
+def test_daily_counts_stale_samples() -> None:
+    d, _ = update_daily(None, None, _snap(1, 1000), "2026-12-04", idle=True)
+    assert (d["samples"], d["stale_samples"], d["unhealthy"]) == (1, 1, 0)
+
+
+# ── 日报自门控 ──
+
+from mybot.tasks.souti_daily import due_for  # noqa: E402
+
+
+def test_daily_gate_before_report_hour() -> None:
+    assert due_for(8, 9, {}, "2026-12-03") is False
+
+
+def test_daily_gate_due_after_hour() -> None:
+    assert due_for(9, 9, {}, "2026-12-03") is True
+    assert due_for(23, 9, {}, "2026-12-03") is True  # 迟到也要发
+
+
+def test_daily_gate_not_resent_after_delivery() -> None:
+    sent = {"date": "2026-12-03", "notified": True}
+    assert due_for(10, 9, sent, "2026-12-03") is False
+    assert due_for(10, 9, sent, "2026-12-04") is True  # 新的一天照发
+
+
+def test_daily_gate_retries_until_delivered() -> None:
+    sent = {"date": "2026-12-03", "notified": False}
+    assert due_for(9, 9, sent, "2026-12-03") is True  # 发过但未确认送达 → 重试

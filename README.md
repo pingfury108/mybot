@@ -69,9 +69,15 @@ on_error  = "notify"   # 失败也推一条；silent 则只记日志
 | 档位 | 含义 |
 |---|---|
 | `ok` | 健康，静默 |
-| `warn` | 上游抖动/降级信号 |
-| `crit` | 服务侧确定异常（连接被拒绝、`identity_invalid`） |
+| `warn` | 上游抖动/降级信号（`healthy=false` 连续 ≥2 次才推，单次抖动静默） |
+| `crit` | 服务侧确定异常（连接被拒绝、`identity_invalid`、持续 unhealthy） |
 | `unknown` | 本机网络不可达，**不冒充服务故障** |
 
-推送规则：只在档位变化或同档位超过 `cooldown_seconds` 时推；
-恢复消息只在「确实推送过告警」且异常持续 ≥ `min_bad_seconds` 时才推，避免闪断刷屏。
+新鲜度（对应服务端 stale 语义）：无流量时 `consecutive_fail`/`last_search.outcome`
+是陈旧值，不作为告警依据——「没人用」与「真挂了」由此区分。
+推送规则：只在档位变化或同档位超过 `cooldown_seconds`（2 小时）时推；
+恢复消息只在「确实推送过告警」且异常持续 ≥ `min_bad_seconds` 时才推。
+
+日报（`souti_daily`）：每天 `report_hour`（默认 9 点）后推昨日概况。
+自门控设计——cron 每 10 分钟触发，内部按「该日期是否已确认送达」去重；
+TG 瞬断、进程重启、错过整点都不会吞掉日报，最多迟到（标题会标「迟到」）。
