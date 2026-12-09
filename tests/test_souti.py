@@ -281,8 +281,11 @@ def test_daily_bad_samples_and_latency() -> None:
 
     bad = _snap(1, 1000)
     bad["healthy"] = False
-    d, _ = update_daily(None, None, bad, "2026-11-03")
+    d, _ = update_daily(None, None, bad, "2026-11-03", top_level=True)
     assert (d["samples"], d["bad_samples"], d["max_latency"]) == (1, 1, 300)
+    # 不带 top_level（per-provider 桶）不计服务级 unhealthy
+    d2, _ = update_daily(None, None, bad, "2026-11-03")
+    assert (d2["samples"], d2["bad_samples"]) == (1, 0)
 
 
 def test_render_daily_no_data() -> None:
@@ -412,3 +415,149 @@ def test_daily_gate_not_resent_after_delivery() -> None:
 def test_daily_gate_retries_until_delivered() -> None:
     sent = {"date": "2026-12-03", "notified": False}
     assert due_for(9, 9, sent, "2026-12-03") is True  # 发过但未确认送达 → 重试
+
+
+# ── metrics 维度 ──
+
+from mybot.tasks.souti_watch import fetch_metrics  # noqa: E402
+
+
+def _metrics(**kw) -> dict:
+    base = {
+        ("souti_search_requests_total", "zyb"): 100.0,
+        ("souti_search_failures_total", "zyb"): 0.0,
+        ("souti_search_consecutive_failures", "zyb"): 0.0,
+        ("souti_search_last_timestamp_seconds", "zyb"): 10000.0,
+    }
+    base.update({(k, "zyb"): v for k, v in kw.items()})
+    return base
+
+
+def test_metrics_high_fail_ratio_warns() -> None:
+    m = _metrics(**{
+        "souti_search_failures_total": 60.0,
+        "souti_search_consecutive_failures": 2.0,
+        "souti_search_last_timestamp_seconds": 9995.0,
+    })
+    level, reasons = evaluate(HEALTHY, None, 0, 3, mode="fresh", now=10000,
+                              window_min=10, metrics=m)
+    assert level == "warn"
+    assert any("metrics" in r for r in reasons)
+
+
+def test_metrics_consecutive_failures_warn() -> None:
+    m = _metrics(**{"souti_search_consecutive_failures": 4.0,
+                    "souti_search_last_timestamp_seconds": 9999.0})
+    level, _ = evaluate(HEALTHY, None, 0, 3, mode="fresh", now=10000,
+                        window_min=10, metrics=m)
+    assert level == "warn"
+
+
+def test_metrics_old_traffic_ignored() -> None:
+    """最后一次请求在窗口外 → metrics 不参与判定（配合 stale 语义）。"""
+    m = _metrics(**{"souti_search_failures_total": 60.0,
+                    "souti_search_last_timestamp_seconds": 1000.0})
+    level, _ = evaluate(HEALTHY, None, 0, 3, mode="idle", now=10000,
+                        window_min=10, metrics=m)
+    assert level == "ok"
+
+
+def test_metrics_empty_graceful() -> None:
+    """/metrics 抓不到（老版本服务）→ 完全不影响判定。"""
+    level, _ = evaluate(HEALTHY, None, 0, 3, mode="fresh", now=10000,
+                        window_min=10, metrics={})
+    assert level == "ok"
+
+
+def test_fetch_metrics_parses_prom_text() -> None:
+    from mybot.tasks.souti_watch import parse_metrics_text
+
+    text = (
+        "# HELP x\n# TYPE x gauge\n"
+        'souti_healthy{provider="zyb"} 1\n'
+        "souti_uptime_seconds 123\n"
+        'souti_search_failures_total{provider="zyb"} 7\n'
+        "not_my_metric 5\n"
+    )
+    m = parse_metrics_text(text)
+    assert m[("souti_healthy", "zyb")] == 1.0
+    assert m[("souti_uptime_seconds", "")] == 123.0
+    assert m[("souti_search_failures_total", "zyb")] == 7.0
+    assert ("not_my_metric", "") not in m
+
+
+# ── 多 provider ──
+
+def _quark(**over) -> dict:
+    q = {
+        "healthy": True, "consecutive_fail": 0, "stale": False,
+        "last_search_age_s": 30,
+        "last_search": {"at": 10000, "outcome": "ok", "count": 3, "latency_ms": 850},
+        "stats": {"total": 5, "ok": 5, "err_limit": 0, "err_network": 0},
+    }
+    q.update(over)
+    return q
+
+
+from mybot.tasks.souti_watch import evaluate_provider  # noqa: E402
+
+
+def test_quark_healthy_ok() -> None:
+    level, _ = evaluate_provider(_quark(), None, 0, 3, 2, "fresh", 10, 10000, {}, "quark")
+    assert level == "ok"
+
+
+def test_quark_unhealthy_warns() -> None:
+    q = _quark(healthy=False, consecutive_fail=2)
+    level, reasons = evaluate_provider(q, None, 2, 3, 2, "fresh", 10, 10000, {}, "quark")
+    assert level == "warn"
+    assert any("healthy=false" in r for r in reasons)
+
+
+def test_quark_stale_failures_not_alerting() -> None:
+    q = _quark(stale=True, last_search_age_s=7200, consecutive_fail=5,
+               last_search={"at": 2800, "outcome": "upstream_error", "count": None, "latency_ms": 800})
+    level, _ = evaluate_provider(q, None, 5, 3, 2, "idle", 10, 10000, {}, "quark")
+    assert level == "ok"  # 无流量时的陈旧失败不告警
+
+
+def test_provider_max_aggregation() -> None:
+    """zyb ok + quark crit → 整体 crit，原因带 provider 前缀。"""
+    qz = _quark(healthy=False, consecutive_fail=5)
+    lv, rs = evaluate_provider(qz, None, 3, 3, 2, "fresh", 10, 10000, {}, "quark")
+    assert lv == "crit"
+    assert any("healthy=false" in r for r in rs)
+
+
+# ── 日报多 provider ──
+
+def test_provider_daily_bucket_independent() -> None:
+    from mybot.tasks.souti_watch import update_daily
+
+    snap = {"healthy": True, "providers": {
+        "zyb": _snap(10, 1000)["providers"]["zyb"],
+        "quark": _quark(stats={"total": 7, "ok": 7, "err_limit": 0}),
+    }}
+    prev = {"healthy": True, "providers": {
+        "zyb": _snap(10, 1000)["providers"]["zyb"],
+        "quark": _quark(stats={"total": 4, "ok": 4, "err_limit": 0}),
+    }}
+    d, _ = update_daily(None, prev, snap, "2026-12-09", provider="quark")
+    assert (d["searches"], d["ok"], d["samples"]) == (3, 3, 1)
+
+
+def test_render_daily_with_other_providers() -> None:
+    from mybot.tasks.souti_daily import render_daily
+
+    day = {"date": "2026-12-08", "searches": 23, "ok": 21, "samples": 720,
+           "bad_samples": 3, "max_latency": 1374}
+    quark = {"date": "2026-12-08", "searches": 12, "ok": 12, "samples": 700,
+             "bad_samples": 0}
+    res = render_daily(day, None, "http://x", other_days={"quark": quark})
+    assert "quark" in res.body
+    assert "<b>12</b>" in res.body  # quark 搜题数
+    assert "100.0%" in res.body
+
+    # 无采样的 provider 也要可见
+    res2 = render_daily(day, None, "http://x", other_days={"quark": {"date": "2026-12-08", "samples": 0}})
+    assert "无采样" in res2.body

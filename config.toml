@@ -50,6 +50,7 @@ description = "souti 服务健康巡检（仅在档位变化/持续异常时推�
 [tasks.souti_watch.options]
 base_url = "http://MiWiFi-R1350-srv.local:27650"
 timeout_s = 5
+providers = "zyb,quark" # 监控哪些 provider（任一 crit 即 crit）
 alert_after_fails = 3 # 服务侧异常连续几次才升级为 crit
 warn_after_fails = 2 # healthy=false 连续几次才推 warn（单次抖动静默）
 unknown_after_fails = 2 # 本机网络不可达连续几次才推（不冒充服务故障）

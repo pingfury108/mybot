@@ -28,7 +28,27 @@ def due_for(now_hour: int, report_hour: int, sent: dict, target_date: str) -> bo
     return True
 
 
-def render_daily(day: dict, snap: dict[str, Any] | None, base_url: str, late: bool = False) -> TaskResult:
+def _provider_line(name: str, day: dict) -> str:
+    """其他 provider 的日报行。"""
+    if not day.get("samples"):
+        return f"{name:<9} （无采样）"
+    icon = "✅" if day.get("bad_samples", 0) == 0 else "⚠️"
+    rate = (day["samples"] - day["bad_samples"]) / day["samples"] * 100
+    errs = sum(
+        int(day.get(k) or 0) for k in ("err_other", "err_timeout", "err_network",
+                                       "err_protocol", "err_verification", "err_auth")
+    )
+    extra = f" · 错误 {errs}" if errs else ""
+    return f"{name:<9} {icon} 搜题 <b>{day.get('searches', 0)}</b> · 健康 {rate:.1f}%{extra}"
+
+
+def render_daily(
+    day: dict,
+    snap: dict[str, Any] | None,
+    base_url: str,
+    late: bool = False,
+    other_days: dict[str, dict] | None = None,
+) -> TaskResult:
     date = str(day.get("date") or "-")
     samples = int(day.get("samples") or 0)
     bad = int(day.get("bad_samples") or 0)
@@ -80,6 +100,11 @@ def render_daily(day: dict, snap: dict[str, Any] | None, base_url: str, late: bo
     if searches == 0:
         lines += ["", "<i>昨日没有任何搜题记录</i>"]
 
+    for pname, b in sorted((other_days or {}).items()):
+        if lines and lines[-1] != "":
+            pass
+        lines.append(_provider_line(pname, b))
+
     return TaskResult(title=title, body="\n".join(lines))
 
 
@@ -106,6 +131,10 @@ async def souti_daily(ctx: TaskContext) -> TaskResult | None:
 
     day = today.get("yesterday") or {}
     day_for_target = day if day.get("date") == target_date else {"date": target_date, "samples": 0}
+    other_days = {
+        name: (b or {}) if (b or {}).get("date") == target_date else {"date": target_date, "samples": 0}
+        for name, b in (today.get("prov_yesterday") or {}).items()
+    }
 
     snap: dict[str, Any] | None = None
     try:  # 当前探测失败不该导致日报发不出去
@@ -120,7 +149,7 @@ async def souti_daily(ctx: TaskContext) -> TaskResult | None:
         "有数据" if day_for_target.get("samples") else "无数据",
         day_for_target.get("samples", 0),
     )
-    result = render_daily(day_for_target, snap, base_url, late)
+    result = render_daily(day_for_target, snap, base_url, late, other_days)
 
     def _mark(_msg_id: int | None) -> None:
         ctx.store.set_state(SENT_KEY, {"date": target_date, "notified": True})
